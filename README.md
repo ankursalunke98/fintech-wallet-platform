@@ -32,6 +32,14 @@ This project implements that model end-to-end, with the additional production pa
 - System accounts (`SYSTEM_DEPOSIT`, etc.) created lazily on first use, modeling external money flow
 - Initial deposit creates a transaction with two ledger entries atomically
 
+### Authentication
+- `POST /api/v1/auth/login` returns a signed JWT; registration, login and the actuator endpoints are public; every other endpoint requires `Authorization: Bearer <token>`
+- Stateless: a custom `JwtAuthFilter` in the Spring Security filter chain validates the token on every request (no server-side sessions)
+- Passwords hashed with BCrypt
+
+### Deposits
+- `POST /api/v1/wallets/{accountId}/deposit` writes a two-entry ledger deposit (system account → wallet) with request validation
+
 ### Balance query
 - Balance is computed on demand from immutable ledger entries
 - `SUM(CASE WHEN entry_type = 'CREDIT' THEN amount ELSE -amount END)` aggregated per account
@@ -126,7 +134,7 @@ This sum should always equal zero in a healthy system. It's the property auditor
 | Persistence | Spring Data JPA / Hibernate |
 | Database | PostgreSQL 16 |
 | Migrations | Flyway |
-| Security | BCrypt password hashing (Spring Security Crypto) |
+| Security | Spring Security, stateless JWT (jjwt), BCrypt |
 | Build | Maven |
 | Containerization | Docker / Docker Compose (Postgres) |
 | JSON | Jackson |
@@ -159,7 +167,9 @@ Postgres comes up on `5432`. The Spring Boot service comes up on `8081`. Flyway 
 
 ```
 POST   /api/v1/users/register
+POST   /api/v1/auth/login                       (returns a JWT)
 POST   /api/v1/wallets
+POST   /api/v1/wallets/{accountId}/deposit
 GET    /api/v1/wallets/{accountId}/balance
 POST   /api/v1/transfers       (requires Idempotency-Key header)
 ```
@@ -172,16 +182,23 @@ curl -X POST http://localhost:8081/api/v1/users/register \
   -H "Content-Type: application/json" \
   -d '{"email":"alice@example.com","password":"secret123","fullName":"Alice"}'
 
+# Log in and keep the token
+TOKEN=$(curl -s -X POST http://localhost:8081/api/v1/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"email":"alice@example.com","password":"secret123"}' | jq -r .token)
+
 # Create a wallet with 1000 initial deposit
 curl -X POST http://localhost:8081/api/v1/wallets \
+  -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"userId":1,"initialDeposit":1000}'
 
 # Check balance
-curl http://localhost:8081/api/v1/wallets/1/balance
+curl http://localhost:8081/api/v1/wallets/1/balance -H "Authorization: Bearer $TOKEN"
 
 # Transfer with idempotency key
 curl -X POST http://localhost:8081/api/v1/transfers \
+  -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: $(uuidgen)" \
   -d '{"fromAccountId":1,"toAccountId":2,"amount":500}'
@@ -209,23 +226,6 @@ Storing a `balance` column would be faster to read but creates two failure modes
 
 For very high-volume systems, a common optimization is to store a periodically-checkpointed balance (every N entries or every hour) and compute the current balance as `checkpoint + recent entries`. This isn't necessary at smaller scale and adds complexity.
 
-### Why two-pass HashMap, not one-pass
-
-(For the related DSA work on character frequency analysis.) Counting frequencies and then finding the first non-repeating character cannot be done in a single pass — when you encounter `'l'` at index 0 of `"loveleetcode"`, you don't yet know whether it will appear again. The two-pass structure is necessary, and it doesn't change the asymptotic complexity: both passes are O(N), total still O(N).
-
----
-
-## Currently in development
-
-These patterns are next, building toward production-grade completeness:
-
-- **Outbox pattern with Kafka** for cross-service event propagation (notification service, fraud rules, downstream consumers)
-- **Redis cache-aside** for hot-path balance reads, with invalidation on transfer
-- **Resilience4j circuit breakers** around external bank API calls, with fallback handling
-- **JWT authentication** with Spring Security filter chain on protected endpoints
-- **Mockito + Testcontainers** test suite covering both unit and integration paths
-- **Multi-service Docker Compose** orchestration with notification-service and Kafka
-
 ---
 
 ## Repository layout
@@ -240,9 +240,9 @@ fintech-wallet-platform/
 │   │   ├── entity/                   # JPA entities + enums
 │   │   ├── dto/                      # Request/response shapes
 │   │   ├── exception/                # Custom exceptions + global handler
-│   │   └── config/                   # Beans (BCrypt encoder)
+│   │   └── security/                 # JWT service, auth filter, Spring Security config
 │   ├── src/main/resources/
-│   │   ├── application.yml
+│   │   ├── application.yaml
 │   │   └── db/migration/             # Flyway migrations (V1, V2, V3)
 │   └── pom.xml
 ├── docker-compose.yml                # Postgres
@@ -251,9 +251,9 @@ fintech-wallet-platform/
 
 ---
 
-## Notes on what's not here yet
+## Scope
 
-The project is deliberately scoped. Things explicitly out of scope for now:
+The project is deliberately scoped. Out of scope for now:
 
 - Multi-currency conversion (currency is INR-only throughout)
 - Cross-border settlement
@@ -262,6 +262,6 @@ The project is deliberately scoped. Things explicitly out of scope for now:
 - Real banking integration (NEFT/RTGS/IMPS adapters)
 - Production monitoring (Prometheus, Grafana, distributed tracing)
 
-Some of these are listed for genuine technical reasons — currency conversion, for instance, requires careful handling of FX rates, rounding rules, and counter-party currency accounts that significantly expand the domain model. Others are roadmap items that I'll add as the project matures.
+Currency conversion, for instance, requires careful handling of FX rates, rounding rules, and counter-party currency accounts that significantly expand the domain model.
 
 The goal here is a clean implementation of the core patterns, not a complete payment processor.
